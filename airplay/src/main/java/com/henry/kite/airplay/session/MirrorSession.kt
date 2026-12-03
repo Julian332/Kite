@@ -24,6 +24,7 @@ import com.henry.kite.airplay.rtsp.RtspClient
 import com.henry.kite.airplay.rtsp.RtspException
 import com.henry.kite.airplay.rtsp.RtspRequest
 import com.henry.kite.airplay.rtsp.RtspResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -183,7 +184,19 @@ class MirrorSession(
             // SETUP with the keymsg we send here, and both sides derive the video
             // stream key from the result. Skipping it leaves receivers that do a
             // real FairPlay decrypt (爱思投屏 among them) with a mismatched key.
-            val fairPlay = doFairPlay(client)
+            val fairPlay = try {
+                doFairPlay(client)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "FairPlay failed; continuing without FairPlay", e)
+                val random = SecureRandom()
+                FairPlayKeys(
+                    aeskey = ByteArray(16).also(random::nextBytes),
+                    eiv = ByteArray(16).also(random::nextBytes),
+                    ekey = byteArrayOf(),
+                )
+            }
 
             // Legacy receivers authenticate here instead (a no-op unless they
             // speak HAP); the modern path already paired above.
@@ -276,24 +289,6 @@ class MirrorSession(
         }
     }
 
-    /**
-     * Returns session keys once the control channel is authenticated, or null when
-     * the receiver wants no pairing at all.
-     *
-     * The decision tree is doubletake's (`Pair` + `performTransientSetupAndVerify`),
-     * driven by GET /info status flags merged with the advertised features:
-     *
-     *   - saved credentials → pair-verify alone;
-     *   - password required + modern receiver → transient pairing, because on
-     *     such receivers (macOS) the password belongs to HTTP Digest and feeding
-     *     it to SRP is rejected as a bad code;
-     *   - password required + legacy receiver → full pair-setup with the
-     *     password as the SRP secret;
-     *   - on-screen PIN advertised → pair-pin-start + full pair-setup under
-     *     HKP 5 with the screen-capture ACL;
-     *   - otherwise → silent pairing first (transient when modern, raw binary
-     *     otherwise), falling back to code pairing on a fresh connection.
-     */
     private suspend fun authenticate(client: RtspClient, pinProvider: PinProvider): SessionKeys? {
         if (receiver.pairingPath != PairingPath.HAP) {
             Log.w(TAG, "[PAIR] pairing path: ${receiver.pairingPath}; continuing unauthenticated")
@@ -320,12 +315,11 @@ class MirrorSession(
         }
     }
 
-    /** Re-uses a stored pairing: plain pair-verify, or raw verify on plaintext. */
     private suspend fun verifyStored(client: RtspClient, stored: PairingCredentials): SessionKeys? {
         _state.value = SessionState.Pairing(receiver)
         if (stored.protocol == PairingProtocol.RAW) {
             verifyRaw(client, stored)
-            return null // Raw pairings leave the control channel plaintext.
+            return null
         }
         return PairVerify(client, stored, stored.protocol).verify().also {
             client.enableEncryption(it)
@@ -351,28 +345,15 @@ class MirrorSession(
         )
 
         return when {
-            // The password belongs to Digest, never SRP — but Mac-class
-            // receivers also refuse transient pairing outright (doubletake's
-            // own code is rejected the same way, verified live). Fall back to
-            // the on-screen PIN flow, which is what actually pairs.
             passwordRequired && modern && transientCapable ->
                 tryTransientThenCode(client, pinProvider)
-
             passwordRequired -> codePairing(client, pinProvider, PairingProtocol.HAP_LEGACY)
-
             pinRequired -> codePairing(client, pinProvider, PairingProtocol.HAP_SCREEN_CAPTURE)
-
             !transientCapable -> codePairing(client, pinProvider, hkpProtocol(modern))
-
             else -> silentPairing(client, pinProvider, modern)
         }
     }
 
-    /**
-     * Modern password receiver: try the silent transient exchange, and when
-     * the receiver refuses it, ask for the on-screen PIN on a fresh
-     * connection — pair-pin-start with HKP 5 is what makes the code appear.
-     */
     private suspend fun tryTransientThenCode(client: RtspClient, pinProvider: PinProvider): SessionKeys = try {
         transientPairing(client)
     } catch (e: PairingException) {
@@ -382,18 +363,13 @@ class MirrorSession(
         codePairing(client, pinProvider, PairingProtocol.HAP_SCREEN_CAPTURE)
     }
 
-    /**
-     * Silent pairing (nothing displayed, nothing asked): transient when the
-     * receiver is modern, raw binary otherwise. On refusal the state machine
-     * needs a clean connection before code pairing.
-     */
     private suspend fun silentPairing(client: RtspClient, pinProvider: PinProvider, modern: Boolean): SessionKeys? {
         val silent = runCatching {
             if (modern) transientPairing(client) else legacySilent(client)
         }.onFailure { Log.i(TAG, "Silent pairing refused: ${it.message}") }
             .getOrNull()
         if (silent != null) return silent
-        if (rawSharedSecret != null) return null // Raw pairing completed, plaintext.
+        if (rawSharedSecret != null) return null
 
         Log.i(TAG, "Silent pairing refused; reconnecting for code pairing")
         runCatching { client.close() }
@@ -401,11 +377,9 @@ class MirrorSession(
         return codePairing(client, pinProvider, hkpProtocol(modern))
     }
 
-    /** Legacy receivers pair under HKP 3; modern ones under HKP 5 with the ACL. */
     private fun hkpProtocol(modern: Boolean): PairingProtocol =
         if (modern) PairingProtocol.HAP_SCREEN_CAPTURE else PairingProtocol.HAP_LEGACY
 
-    /** Silent transient pairing; credentials are stored, nothing is shown anywhere. */
     private suspend fun transientPairing(client: RtspClient): SessionKeys {
         _state.value = SessionState.Pairing(receiver)
         val result = TransientPairSetup(client).perform()
@@ -416,13 +390,6 @@ class MirrorSession(
         return result.keys
     }
 
-    /**
-     * Silent pairing for legacy-classified receivers: the original raw binary
-     * protocol first, TLV8 transient at HKP 3 as the fallback — doubletake's
-     * legacy chain. Null means the control channel stays plaintext (raw
-     * succeeded) or nothing silent was accepted; [rawSharedSecret] tells the
-     * two apart.
-     */
     private suspend fun legacySilent(client: RtspClient): SessionKeys? {
         val serverKey = fetchReceiverInfo(client).publicKey
         if (serverKey == null) {
@@ -455,12 +422,6 @@ class MirrorSession(
         rawSharedSecret = result.sharedSecret
     }
 
-    /**
-     * Code/password pairing: raises the receiver's prompt (pair-pin-start is
-     * what makes macOS open its pairing window and Apple TV display its code),
-     * collects the code, runs full pair-setup and pair-verify, and stores the
-     * credentials only once the receiver has accepted them.
-     */
     private suspend fun codePairing(
         client: RtspClient,
         pinProvider: PinProvider,
@@ -503,11 +464,6 @@ class MirrorSession(
 
     private class ReceiverProbe(val statusFlags: Long?, val features: Long?, val publicKey: ByteArray?)
 
-    /**
-     * GET /info, the same probe doubletake runs before pairing. It reports the
-     * status flags that select the pairing path and, for the raw protocol, the
-     * receiver's long-term Ed25519 key.
-     */
     private suspend fun fetchReceiverInfo(client: RtspClient): ReceiverProbe {
         val response = client.send(
             RtspRequest(
@@ -537,16 +493,6 @@ class MirrorSession(
         )
     }
 
-    /**
-     * Runs the real FairPlay SAP v3 handshake (doubletake FairPlaySetup).
-     *
-     * Round trips on `POST /fp-setup`: the fixed FPLY m1, the receiver's m2
-     * naming the mode, and our m3 carrying the local SAP plus the white-box
-     * exchange tail. The receiver validates the record structure — the old
-     * random-keymsg shortcut is answered with 403. The stream key it will
-     * unwrap from the SETUP's `ekey` is the raw key we chose, mixed with the
-     * pair-verify secret when the pairing carried X-Apple-PD.
-     */
     private suspend fun doFairPlay(client: RtspClient): FairPlayKeys {
         val random = SecureRandom()
         val fpsap = FpsapSession(random)
@@ -567,7 +513,6 @@ class MirrorSession(
         return FairPlayKeys(aeskey = aeskey, eiv = eiv, ekey = ekey)
     }
 
-    /** Legacy UxPlay-form SETUP sequence: root ekey/eiv, media streams, RECORD. */
     private suspend fun setupLegacySession(
         client: RtspClient,
         deviceId: String,
@@ -619,12 +564,6 @@ class MirrorSession(
         )
     }
 
-    /**
-     * Negotiates the audio stream and opens its socket.
-     *
-     * The control port has to be listening before SETUP announces it, because
-     * the receiver may start sending resend requests as soon as it replies.
-     */
     private suspend fun setUpAudio(
         client: RtspClient,
         deviceId: String,
@@ -647,12 +586,8 @@ class MirrorSession(
 
             val audioPort = parseDataPort(response)
                 ?: throw RtspException("Audio SETUP reply carried no dataPort")
-            // The receiver's control port carries our 0xd4 clock sync; without
-            // it UxPlay-class receivers drop every audio frame as stale.
             val receiverControlPort = parseControlPort(response) ?: 0
 
-            // Same stream key as video, but CBC with the eiv we sent in SETUP.
-            // The legacy stream is ALAC — 352-sample frames (see SetupRequests).
             val stream = AudioStream(
                 address = receiver.address,
                 port = audioPort,
@@ -661,8 +596,6 @@ class MirrorSession(
                 remoteControlPort = receiverControlPort,
             )
             stream.connect()
-            // Resend requests arrive on the control channel; the stream answers
-            // them from its own packet cache on the same socket it sends with.
             control.onResend = { startSeq, count -> stream.resend(startSeq, count) }
             audioStream = stream
             Log.i(TAG, "Audio channel up: UDP $audioPort, control ${control.port}")
@@ -674,31 +607,13 @@ class MirrorSession(
         }
     }
 
-    /**
-     * Keeps the receiver from declaring us offline.
-     *
-     * UxPlay wants `POST /feedback` every two seconds once RECORD has gone out,
-     * and tears the session down after 15 seconds of silence. This runs on the
-     * RTSP control connection, whose own mutex serialises it against any other
-     * request in flight. A failure here is not fatal on its own — the receiver
-     * decides when to give up — so it is logged and retried on the next tick.
-     */
     private fun startFeedbackLoop(client: RtspClient) {
         feedbackJob?.cancel()
         feedbackJob = scope.launch {
-            // A dead receiver times out the feedback POST repeatedly; two
-            // consecutive failures mean it is gone (the RTSP read timeout is
-            // 15 s, so this adds at most ~30 s of grace before declaring it).
             var feedbackFailures = 0
             while (isActive && client.isConnected) {
                 delay(FEEDBACK_INTERVAL_MS)
                 if (!isActive || !client.isConnected) break
-                // Modern sessions also carry the data-channel keepalive the
-                // reference sends every second (doubletake dataHeartbeatLoop).
-                // A receiver that stopped mirroring resets this TCP channel; the
-                // write then throws within a tick or two. That must end the
-                // session gracefully — an unguarded throw here kills the whole
-                // process, which is exactly what it used to do.
                 runCatching { stream?.sendHeartbeat() }
                     .onFailure { error ->
                         Log.w(TAG, "Data channel heartbeat failed; receiver is gone", error)
@@ -725,7 +640,6 @@ class MirrorSession(
         uri = uri,
         headers = buildMap {
             put("Content-Type", CONTENT_TYPE_OCTET_STREAM)
-            // Encryption type 32 = FairPlay SAP; the receiver 403s fp-setup without it.
             if (et) put("X-Apple-ET", "32")
         },
         body = body,
@@ -735,29 +649,15 @@ class MirrorSession(
 
     private fun IntArray.toUByteByteArray(): ByteArray = ByteArray(size) { this[it].toByte() }
 
-    /**
-     * Builds the AES-128-CTR payload cipher.
-     *
-     * The receiver derives the stream key from the FairPlay-decrypted audio key
-     * (the `ekey` in the first SETUP) with the key material from our m3.
-     */
     private fun buildCipher(streamConnectionId: Long, audioKey: ByteArray): StreamCipher =
         StreamCipher.forAudioKey(audioKey, streamConnectionId)
 
-    /**
-     * The FairPlay stream master key: the raw key for unmixed pairings, or
-     * `SHA-512(fpKey || ecdh_secret)[:16]` when pair-verify carried
-     * X-Apple-PD: 1 (doubletake deriveStreamMasterKey). Raw pairings mix only
-     * when the receiver does not advertise feature bit 27.
-     */
     private fun streamMasterKey(fairPlay: FairPlayKeys): ByteArray {
         val credentials = activeCredentials
         val mixSecret = when {
             credentials?.protocol == PairingProtocol.RAW ->
                 rawSharedSecret?.takeIf { !receiver.features.supportsLegacyPairing }
-
             credentials?.protocol?.usesPdMixing == true -> sessionKeys?.sharedSecret
-
             else -> null
         } ?: return fairPlay.aeskey
 
@@ -793,25 +693,15 @@ class MirrorSession(
         return first["dataPort"].asInt() ?: first["port"].asInt()
     }
 
-    /** The receiver's audio control port from the type-96 SETUP reply, if any. */
     private fun parseControlPort(response: RtspResponse): Int? {
         val plist = runCatching { BinaryPlistReader.read(response.body) }.getOrNull() ?: return null
         val stream = plist.asDict()?.get("streams").asArray()?.firstOrNull().asDict() ?: return null
         return stream["controlPort"].asInt()
     }
 
-    /**
-     * Recomputes the send rate from the bytes moved since the last call.
-     *
-     * A rate says something a running total does not: whether the link is
-     * keeping up right now. Audio counts toward it too, since both streams
-     * share the same Wi-Fi.
-     */
     fun refreshStatistics() {
         val current = _state.value
         if (current !is SessionState.Mirroring && current !is SessionState.StreamingAudio) return
-        // Sound-only sessions have no video channel; a video-only session has no
-        // audio. Missing pieces count as zero rather than skipping the tick.
         val videoBytes = stream?.statistics?.bytes ?: 0L
         val audioBytes = (audioStream?.statistics?.bytes ?: 0L) + (modernAudio?.statistics?.bytes ?: 0L)
         val totalBytes = videoBytes + audioBytes
@@ -822,7 +712,6 @@ class MirrorSession(
         lastStatsBytes = totalBytes
         lastStatsAt = now
 
-        // First tick has no interval to divide by.
         if (previousAt == 0L) return
         val elapsedNanos = now - previousAt
         if (elapsedNanos <= 0) return
@@ -835,7 +724,6 @@ class MirrorSession(
             else -> current
         }
 
-        // doubletake-style periodic sender report, one per stats window.
         Log.i(
             TAG,
             "[TX] video=%s frames=%d audio=%s packets=%d total=%.2f Mbps".format(
@@ -856,15 +744,11 @@ class MirrorSession(
     private fun formatKbps(kbps: Long): String = if (kbps >= 10_000) "%.1f Mbps".format(kbps / 1000.0) else "$kbps kbps"
 
     override fun close() {
-        // Stop the heartbeat before TEARDOWN so it cannot race the closing socket.
         feedbackJob?.cancel()
         feedbackJob = null
         val client = rtsp
         val deviceId = receiver.deviceId ?: sessionUuid
         if (client?.isConnected == true) {
-            // Fire-and-forget: reading the response would block the caller (the
-            // main service thread) for up to the read timeout on receivers that
-            // just walked away. The receiver also tears down when we close.
             runCatching { client.writeOnly(SetupRequests.teardown(deviceId, sessionUuid)) }
                 .onFailure { Log.d(TAG, "TEARDOWN did not complete", it) }
         }
@@ -887,18 +771,8 @@ class MirrorSession(
         if (_state.value !is SessionState.Failed) _state.value = SessionState.Idle
     }
 
-    /**
-     * Sends [request] with whatever Digest authorization the control connection
-     * has already established. Password-protected receivers challenge the very
-     * first request; [RtspClient] answers it and stamps the cached nonce onto
-     * everything that follows.
-     */
     private suspend fun sendAuthorized(client: RtspClient, request: RtspRequest): RtspResponse = client.send(request)
 
-    /**
-     * The Digest credential: the stored password first, then a fresh dialog
-     * answer (kept for next time). Null means the user dismissed the prompt.
-     */
     private suspend fun resolvePassword(): String =
         runCatching { credentialStore.loadPassword(receiver.stableId) }.getOrNull()
             ?: passwordProvider?.requestPassword()?.also { entered ->
@@ -916,32 +790,18 @@ class MirrorSession(
     private companion object {
         const val TAG = "MirrorSession"
         const val CONTENT_TYPE_OCTET_STREAM = "application/octet-stream"
-
-        /**
-         * /info statusFlags bit 7: a playback password is configured — for
-         * modern receivers it answers Digest challenges only, never SRP.
-         */
         const val STATUS_FLAG_PASSWORD = 1L shl 7
-
-        /** /info statusFlags bit 9: the receiver displays a one-time code for pairing. */
         const val STATUS_FLAG_PIN_PAIRING = 1L shl 9
-
         const val FAIRPLAY_KEY_BYTES = 16
-
-        /** UxPlay expects feedback every two seconds and gives up after 15. */
         const val FEEDBACK_INTERVAL_MS = 2_000L
-
         const val NANOS_PER_SECOND = 1_000_000_000L
     }
 }
 
-/** Result of the FairPlay handshake: the shared AES key plus the wrapped form. */
 internal class FairPlayKeys(val aeskey: ByteArray, val eiv: ByteArray, val ekey: ByteArray)
 
-/** Convenience accessor used while reading receiver capability plists. */
 internal fun PlistValue?.dictValue(key: String): PlistValue? = asDict()?.get(key)
 
-/** Hex dump for tracing binary bodies in the log. */
 internal fun ByteArray.toHex(): String {
     val sb = StringBuilder(size * 2)
     for (b in this) sb.append("0123456789ABCDEF"[b.toInt() shr 4 and 0xF]).append("0123456789ABCDEF"[b.toInt() and 0xF])
